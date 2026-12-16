@@ -3,215 +3,248 @@ import { Helpers, Utils } from 'tnp-core/src';
 import { _, UtilsString } from 'tnp-core/src';
 const log = Log.create('rename-rule', Level.WARN, Level.ERROR);
 
-export class RenameRule {
-  static from(pArgs: string): RenameRule[] {
-    pArgs = pArgs.replace(/\=\>/g, '->');
-    let args = pArgs.split(/(\'|\")(\ )+(\'|\")/).filter(f => !!f) as string[];
-    log.d('---- Rules ----');
-    args.forEach(a => {
-      log.d(a);
-    });
-    log.d('---------------');
-    return args
-      .filter(a => a.search('->') !== -1)
-      .map(a => {
-        const [from, to] = a.split('->');
-        if (!from || !to) {
-          Helpers.error(
-            `Incorrect rule
-        "${from}" -> "${to}"
-        please follow pattern: 'test name -> my new name '`,
-            false,
-            true,
-          );
-        }
-        return new RenameRule(from.trim(), to.trim());
-      });
-  }
+type Pair = [string, string];
+type Options = {
+  orgString: string;
+  fileName?: string;
+  replaceAllPossibilities?: boolean;
+  context?: 'auto' | 'class' | 'template';
+};
 
-  public readonly fromWhiteSpaceReplaced: string;
+function words(value: string): string[] {
+  return (
+    value
+      .replace(/([A-Z]+)([A-Z][a-z])/g, '$1 $2')
+      .replace(/([a-z0-9])([A-Z])/g, '$1 $2')
+      .toLowerCase()
+      .match(/[\p{L}\p{N}]+/gu) ?? []
+  );
+}
 
-  public readonly toWhiteSpaceReplaced: string;
-
-  constructor(
-    public readonly from: string,
-    public readonly to: string,
-  ) {
-    this.fromWhiteSpaceReplaced = from.trim().toLowerCase().replace(/\W/g, ' ');
-    this.toWhiteSpaceReplaced = to.trim().toLowerCase().replace(/\W/g, ' ');
-  }
-
-  applyTo(s: string): boolean {
-    s = s.trim().toLowerCase().replace(/\W/g, '');
-    const res = s.search(this.from.replace(/\W/g, '')) !== -1;
-    return res;
-  }
-
-  toString = () => {
-    return `${this.from} => ${this.to}`;
+function formats(parts: string[]) {
+  const title = parts.map(w => w.charAt(0).toUpperCase() + w.slice(1));
+  const spaced = parts.join(' ');
+  const numbered = spaced
+    .replace(/([a-z])(\d)/g, '$1 $2')
+    .replace(/(\d)([a-z])/g, '$1 $2');
+  return {
+    kebab: parts.join('-'),
+    camel: parts[0] + title.slice(1).join(''),
+    pascal: title.join(''),
+    constant: parts.join('_').toUpperCase(),
+    snake: parts.join('_'),
+    title: title.join(' '),
+    upper: spaced.toUpperCase(),
+    lower: spaced,
+    compact: parts.join(''),
+    numbered: numbered.replaceAll(' ', '-'),
   };
+}
 
-  includes(orgString) {
-    return !_.isUndefined(
-      this.combinationsData(true).combinationsAll.find(v => {
-        const [from, to] = v;
-        return orgString === to;
-      }),
+function escapePattern(value: string) {
+  return value.replace(/[.*+?^$()|[\]\\]/g, '\\$&');
+}
+
+export class RenameRule {
+  static from(input: string): RenameRule[] {
+    const rules: RenameRule[] = [];
+    let rest = input.trim();
+
+    const unquote = (value: string): string =>
+      value
+        .trim()
+        .replace(/^(["'])(.*?)\1$/s, '$2')
+        .trim();
+
+    const error = () => new Error(`Expected "from => to", but got "${input}"`);
+
+    while (rest) {
+      // Entire rule wrapped in quotes
+      const quotedRule =
+        /^(["'])((?:(?!\1).)*?(?:=>|->)(?:(?!\1).)*?)\1(?=\s|$)/s.exec(rest);
+
+      if (quotedRule) {
+        const parts = quotedRule[2].split(/=>|->/);
+
+        if (parts.length !== 2) {
+          throw error();
+        }
+
+        rules.push(new RenameRule(unquote(parts[0]), unquote(parts[1])));
+        rest = rest.slice(quotedRule[0].length).trimStart();
+        continue;
+      }
+
+      // Individually quoted or unquoted values
+      const match =
+        /^("[^"]*"|'[^']*'|[^'"]+?)\s*(?:=>|->)\s*("[^"]*"|'[^']*'|[^'"]+?)(?=\s+["']|$)/s.exec(
+          rest,
+        );
+
+      if (!match) {
+        throw error();
+      }
+
+      const from = unquote(match[1]);
+      const to = unquote(match[2]);
+
+      if (!from || !to || /=>|->/.test(from + ' ' + to)) {
+        throw error();
+      }
+
+      rules.push(new RenameRule(from, to));
+      rest = rest.slice(match[0].length).trimStart();
+    }
+
+    return rules;
+  }
+
+  readonly from: string;
+
+  readonly to: string;
+
+  readonly fromWhiteSpaceReplaced: string;
+
+  readonly toWhiteSpaceReplaced: string;
+
+  private readonly weak: boolean;
+
+  private readonly template: Map<string, string>;
+
+  private readonly code: Map<string, string>;
+
+  private readonly pattern: RegExp;
+
+  constructor(from: string, to: string) {
+    this.from = from.trim();
+    this.to = to.trim();
+    if (!this.from || !this.to)
+      throw new Error('Both rename values are required');
+    const source = words(this.from);
+    const target = words(this.to);
+    this.fromWhiteSpaceReplaced = source.join(' ');
+    this.toWhiteSpaceReplaced = target.join(' ');
+    // Package IDs, paths and other punctuation-sensitive strings are literal.
+    const literal =
+      !source.length ||
+      !target.length ||
+      /[^\p{L}\p{N}_\s-]/u.test(this.from + this.to);
+    this.weak = !literal && source.length === 1;
+    this.template = new Map();
+    if (literal) {
+      this.template.set(this.from, this.to);
+    } else {
+      const a = formats(source);
+      const b = formats(target);
+      for (const key of Object.keys(a) as Array<keyof typeof a>) {
+        if (!this.template.has(a[key])) this.template.set(a[key], b[key]);
+      }
+      if (!this.template.has(this.from)) this.template.set(this.from, this.to);
+    }
+    this.code = new Map(this.template);
+    if (this.weak) this.code.set(source[0], formats(target).camel);
+    const alternatives = [...this.template.keys()]
+      .sort((a, b) => b.length - a.length)
+      .map(key =>
+        this.weak && key === source[0]
+          ? '(?<![a-zA-Z0-9])' + escapePattern(key)
+          : escapePattern(key),
+      );
+    const pattern = alternatives.join('|');
+    this.pattern = new RegExp(
+      this.weak ? '(?:' + pattern + ')(?![a-z])' : pattern,
+      'g',
     );
+  }
+
+  applyTo(value: string): boolean {
+    return value.search(this.pattern) !== -1;
+  }
+
+  toString = () => this.from + ' => ' + this.to;
+
+  includes(value: string): boolean {
+    return [...this.template.values(), ...this.code.values()].includes(value);
   }
 
   combinationsData(getAll = false): {
     isWeakFrom: boolean;
-    combinationsAll?: string[][];
-    combinationsInClass?: string[][];
-    combinationsInTemplate?: string[][];
+    combinationsAll?: Pair[];
+    combinationsInClass?: Pair[];
+    combinationsInTemplate?: Pair[];
   } {
-    const thisTo = this.toWhiteSpaceReplaced;
-    const thisFrom = this.fromWhiteSpaceReplaced;
-
-    /**
-     * Example: thisFrom === 'entity'; thisTo => 'entity-new'
-     * - we are not sure if 'entity' alone should be 'entity-new' or 'entityNew'
-     */
-    const isWeakFrom = _.kebabCase(thisFrom).split('-').length <= 1;
-
-    if (isWeakFrom && !getAll) {
+    if (this.weak && !getAll) {
       return {
-        isWeakFrom,
-        combinationsInTemplate: [
-          [_.upperCase(thisFrom), _.snakeCase(thisTo).toUpperCase()], // ENTITY => HELLO_KITTY
-          [
-            _.upperFirst(_.camelCase(thisFrom)),
-            _.upperFirst(_.camelCase(thisTo)),
-          ], // Entity => HelloKitty
-          ['"' + _.camelCase(thisFrom) + '.', '"' + _.camelCase(thisTo) + '.'], // entity => helloKitty
-          [
-            UtilsString.kebabCaseNoSplitNumbers(thisFrom),
-            UtilsString.kebabCaseNoSplitNumbers(thisTo),
-          ], // entity1 => hello1-kitty
-        ],
-        combinationsInClass: [
-          [
-            _.upperFirst(_.camelCase(thisFrom)),
-            _.upperFirst(_.camelCase(thisTo)),
-          ], // Entity => HelloKitty
-          [_.upperCase(thisFrom), _.snakeCase(thisTo).toUpperCase()], // MY ENTITY => HELLO_KITTY
-          [_.camelCase(thisFrom), _.camelCase(thisTo)], // entity => helloKitty
-        ],
+        isWeakFrom: true,
+        combinationsInClass: [...this.code],
+        combinationsInTemplate: [...this.template],
       };
     }
     return {
       isWeakFrom: false,
       combinationsAll: [
-        // TODO 'rs.asdasd-asd-A.'
-        [
-          UtilsString.kebabCaseNoSplitNumbers(thisFrom),
-          UtilsString.kebabCaseNoSplitNumbers(thisTo),
-        ], // my-entity => hello1-kitty
-        [_.kebabCase(thisFrom), _.kebabCase(thisTo)], // my-entity => hello-kitty
-        [_.camelCase(thisFrom), _.camelCase(thisTo)], // myEntity => helloKitty
-        [
-          _.upperFirst(_.camelCase(thisFrom)),
-          _.upperFirst(_.camelCase(thisTo)),
-        ], // MyEntity => HelloKitty
-        [_.snakeCase(thisFrom), _.snakeCase(thisTo)], // my_entity => hello_kitty
-        [
-          _.snakeCase(thisFrom).toUpperCase(),
-          _.snakeCase(thisTo).toUpperCase(),
-        ], // MY_ENTITY => HELLO_KITTY
-        [_.startCase(thisFrom), _.startCase(thisTo)], // My Entity => Hello Kitty
-        [_.upperCase(thisFrom), _.upperCase(thisTo)], // MY ENTITY => HELLO KITTY
-        [_.lowerCase(thisFrom), _.lowerCase(thisTo)], // my entity => hello kitty
-        [
-          _.camelCase(thisFrom).toLocaleLowerCase(),
-          _.camelCase(thisTo).toLocaleLowerCase(),
-        ], // myentity => hellokitty
+        ...this.template,
+        ...[...this.code].filter(([key, v]) => this.template.get(key) !== v),
       ],
     };
   }
 
-  /**
-   * @param orgString input string
-   * @returns string with all possible combinations replaced
-   */
   replaceInString(orgString: string): string {
-    return this.replace({
-      orgString,
-      replaceAllPossibilities: true,
-    });
+    return this.replace({ orgString, replaceAllPossibilities: true });
   }
 
-  /**
-   *
-   * @param orgString (file name OR file content)
-   * @param replaceAllPossibilities when changing file notent (not name only)
-   */
-  replace(options: {
-    /**
-     * file name for debugging
-     */
-    fileName?: string;
-    orgString: string;
-    replaceAllPossibilities?: boolean;
-  }) {
-    let { fileName, orgString, replaceAllPossibilities } = options;
-    if (typeof orgString !== 'string') {
-      Helpers.log({ orgString });
-      Helpers.warn(`[magic-renamer][not a string] fielname ${fileName}`);
+  replace({
+    orgString,
+    fileName = '',
+    replaceAllPossibilities = false,
+    context = 'auto',
+  }: Options): string {
+    if (typeof orgString !== 'string') return orgString;
+    if (!this.weak && !replaceAllPossibilities) {
+      for (const [key, value] of this.template) {
+        if (orgString.includes(key))
+          return orgString.replaceAll(key, () => value);
+      }
       return orgString;
     }
-    replaceAllPossibilities = !!replaceAllPossibilities;
-    const combinationsData = this.combinationsData();
-    if (combinationsData.isWeakFrom) {
-      const lines = orgString.split('\n');
-      for (let lineIndex = 0; lineIndex < lines.length; lineIndex++) {
-        const line = lines[lineIndex];
 
-        let combinations = combinationsData.combinationsInTemplate;
-        if (line.includes('inject(')) {
-          // QUICK_FIX for component class variables
-          combinations = combinationsData.combinationsInClass;
-        }
-
-        for (
-          let combinationIndex = 0;
-          combinationIndex < combinations.length;
-          combinationIndex++
-        ) {
-          let [from, to] = combinations[combinationIndex];
-          // console.log({ from, to });
-
-          lines[lineIndex] = lines[lineIndex].replace(
-            new RegExp(Utils.escapeStringForRegEx(from), 'g'),
-            to,
-          );
-        }
-      }
-      orgString = lines.join('\n');
-    } else {
-      const combinations = combinationsData.combinationsAll;
-      for (
-        let combinationIndex = 0;
-        combinationIndex < combinations.length;
-        combinationIndex++
-      ) {
-        const combination = combinations[combinationIndex];
-        let [from, to] = combination;
-        if (orgString.search(from) !== -1) {
-          const regex = new RegExp(Utils.escapeStringForRegEx(from));
-          log.i(`apply! "${regex.source}" to file ${fileName} => "${to}"`);
-          orgString = orgString.replace(
-            new RegExp(Utils.escapeStringForRegEx(from), 'g'),
-            to,
-          );
-
-          if (!replaceAllPossibilities) {
-            return orgString;
-          }
-        }
-      }
-    }
-
-    return orgString;
+    // Only single-word sources need context. Keep selectors kebab-case
+    // and use camelCase in expressions, bindings and TypeScript identifiers.
+    const codeFile = /\.[cm]?[jt]sx?$/i.test(fileName);
+    return orgString.replace(this.pattern, (key: string, offset: number) => {
+      const fallback = this.template.get(key)!;
+      if (this.code.get(key) === fallback) return fallback;
+      if (context !== 'auto')
+        return context === 'class' ? this.code.get(key)! : fallback;
+      const before = orgString.slice(
+        orgString.lastIndexOf('\n', offset - 1) + 1,
+        offset,
+      );
+      const after = orgString.slice(
+        offset + key.length,
+        offset + key.length + 1,
+      );
+      if (
+        /^\.(?:component|directive|service|pipe|module|spec|test|html|scss|css|ts|js)\b/i.test(
+          orgString.slice(offset + key.length, offset + key.length + 20),
+        )
+      )
+        return fallback;
+      const lineEnd = orgString.indexOf('\n', offset);
+      const line =
+        before + orgString.slice(offset, lineEnd < 0 ? undefined : lineEnd);
+      if (/-$|<\/?$|\bselector\s*:\s*['"]$/.test(before) || after === '-')
+        return fallback;
+      const expression =
+        /{{[^}]*$|[\[(][^\])]*$|[\])]\s*=\s*(?:"[^"]*|'[^']*)$/.test(before);
+      const identifier =
+        /[A-Z.(]/.test(after) ||
+        /\b(?:const|let|var|private|public|protected|readonly)\s+$/.test(
+          before,
+        );
+      return codeFile || expression || identifier || /\binject\s*\(/.test(line)
+        ? this.code.get(key)!
+        : fallback;
+    });
   }
 }
